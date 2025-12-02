@@ -3,6 +3,8 @@ mod interop;
 
 use std::ffi::c_void;
 use std::io;
+use std::sync::Arc;
+
 
 use crate::nt_dir::interop::{
     DIRECTORY_QUERY, DIRECTORY_TRAVERSE, HANDLE, NTSTATUS, NtOpenDirectoryObject,
@@ -21,18 +23,19 @@ fn wrap_windows_error(status: NTSTATUS) -> Result<(), io::Error> {
 }
 
 
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct NtDir {
     handle: interop::HANDLE,
 }
 impl NtDir {
-    pub fn open(path: &str) -> Result<Self, io::Error> {
+    fn open_relative(parent_handle: interop::HANDLE, path: &str) -> Result<Arc<Self>, io::Error> {
         let mut path_u16 = OwnedUnicodeString::from(path);
         let path_us = path_u16.as_unicode_string();
 
         let mut handle = HANDLE::default();
         let mut attributes = OBJECT_ATTRIBUTES {
             Length: core::mem::size_of::<OBJECT_ATTRIBUTES>().try_into().unwrap(),
-            RootDirectory: core::ptr::null_mut(),
+            RootDirectory: parent_handle,
             ObjectName: &path_us,
             Attributes: 0,
             SecurityDescriptor: core::ptr::null(),
@@ -46,12 +49,17 @@ impl NtDir {
             )
         };
         wrap_windows_error(status)?;
-        Ok(Self {
+        Ok(Arc::new(Self {
             handle,
-        })
+        }))
     }
 
-    pub fn get_entries(&self) -> Vec<Result<Entry, io::Error>> {
+    pub fn open(path: &str) -> Result<Arc<Self>, io::Error> {
+        Self::open_relative(core::ptr::null_mut(), path)
+    }
+}
+impl NtDir {
+    pub fn get_entries(self: &Arc<Self>) -> Vec<Result<Entry, io::Error>> {
         // alright, let's query this object
         let mut restart_scan = true;
         let mut buf = vec![0u8; 4*1024*1024];
@@ -84,6 +92,7 @@ impl NtDir {
             let object_name = dir_info_ref.object_name.to_string();
             let type_name = dir_info_ref.object_type_name.to_string();
             entries.push(Ok(Entry {
+                parent: Arc::clone(self),
                 name: object_name,
                 type_name,
             }));
@@ -94,6 +103,16 @@ impl NtDir {
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Entry {
+    pub parent: Arc<NtDir>,
     pub name: String,
     pub type_name: String,
+}
+impl Entry {
+    pub fn open_as_dir(&self) -> Result<Arc<NtDir>, io::Error> {
+        NtDir::open_relative(self.parent.handle, &self.name)
+    }
+
+    pub fn into_name_and_type(self) -> (String, String) {
+        (self.name, self.type_name)
+    }
 }
